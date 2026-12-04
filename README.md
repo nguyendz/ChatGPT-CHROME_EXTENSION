@@ -207,6 +207,14 @@ A debug-log write failure explicitly fails the affected sync operation.
 Rebuild/reload the extension and restart any existing native-host connection
 after updating so both sides support debug logging.
 
+## Multi-source sync research
+
+The [ChatVault API and extraction findings](./docs/multi-source-sync-api-findings.md)
+document Claude, Gemini, Grok, and Perplexity support in the reference exporter,
+its internal message/JSON contracts, and the changes needed for provider-aware
+local sync. The new-source paths are DOM snapshots, not verified history APIs.
+This is research only; this extension still syncs ChatGPT only.
+
 ## Development checks
 
 ```powershell

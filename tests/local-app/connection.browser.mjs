@@ -100,7 +100,7 @@ try {
   const status = await evaluate("chrome.runtime.sendMessage({message:'syncHostStatus'})");
   assert.equal(status.state, 'connected', JSON.stringify(status));
   assert.equal(await evaluate('chrome.runtime.getManifest().permissions.includes("downloads")'), false);
-  assert.equal(status.host.schemaVersion, 5);
+  assert.equal(status.host.schemaVersion, 6);
   assert.equal(status.host.hostVersion, '0.7.0');
   assert.equal(status.host.capabilities.includes('asset-sync'), true);
   assert.equal(status.host.capabilities.includes('message-change-counts'), true);

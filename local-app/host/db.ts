@@ -15,12 +15,13 @@ import { checkProjectCatalogSize, projectItemJson, projectMetadata } from '../..
 import type { ProjectItem } from '../../lib/project-catalog.ts';
 import { writeAssetBlob } from './assets.ts';
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const MAX_UPLOAD_SESSIONS = 4;
 const MAX_CONVERSATION_BYTES = 60 * 1024 * 1024;
 const MAX_SYNC_DIFF_BYTES = 5 * 1024 * 1024;
 const MAX_SYNC_DIFF_PATHS = 64;
 const MAX_SYNC_DIFF_DEPTH = 32;
+const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 const SAFE_SYNC_DIFF_FIELDS = new Set([
   'conversation_id', 'title', 'create_time', 'update_time', 'current_node', 'mapping',
   'parent', 'children', 'message', 'id', 'author', 'role', 'name', 'metadata',
@@ -33,6 +34,12 @@ const SAFE_SYNC_DIFF_FIELDS = new Set([
   'is_study_mode', 'owner', 'sectioned_conversation', 'context_truncation_continuation',
   'finish_details', 'stop', 'stop_tokens', 'is_complete', 'real_author',
 ]);
+
+function isMessageIdPrimaryKeyConflict(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR' &&
+    'errcode' in error && error.errcode === SQLITE_CONSTRAINT_PRIMARYKEY;
+}
+
 type SyncDiffKind = 'added' | 'removed' | 'type-changed' | 'value-changed' |
   'array-length-changed' | 'nested-changed';
 type SyncDiffReport =
@@ -407,6 +414,32 @@ export function openDatabase(directory: string): HostDatabase {
       }
       db.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?)').run(migratedAt);
     }
+    if (typeof version !== 'number' || version < 6) {
+      db.exec(`
+        CREATE TABLE messages_v6(
+          id TEXT NOT NULL,
+          conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          parent_id TEXT,
+          role TEXT NOT NULL,
+          model TEXT,
+          content_type TEXT,
+          text TEXT NOT NULL,
+          create_time REAL,
+          is_on_active_branch INTEGER NOT NULL CHECK(is_on_active_branch IN (0, 1)),
+          PRIMARY KEY(conversation_id, id)
+        );
+        INSERT INTO messages_v6(
+          rowid, id, conversation_id, parent_id, role, model, content_type, text, create_time, is_on_active_branch
+        )
+        SELECT rowid, id, conversation_id, parent_id, role, model, content_type, text, create_time,
+          is_on_active_branch
+        FROM messages;
+        DROP TABLE messages;
+        ALTER TABLE messages_v6 RENAME TO messages;
+        CREATE INDEX messages_conversation_idx ON messages(conversation_id);
+      `);
+      db.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?)').run(new Date().toISOString());
+    }
     db.prepare("UPDATE meta SET value = ? WHERE key = 'host_version'").run(HOST_VERSION);
     db.exec('COMMIT');
   } catch (error) {
@@ -737,11 +770,42 @@ export function openDatabase(directory: string): HostDatabase {
             id, conversation_id, parent_id, role, model, content_type, text, create_time, is_on_active_branch
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
-        for (const message of parsed) {
-          insertMessage.run(
-            message.id, conversationId, message.parentId, message.role, message.model,
-            message.contentType, message.text, message.createTime, message.isOnActiveBranch ? 1 : 0,
-          );
+        const findMessageOwner = db.prepare('SELECT conversation_id FROM messages WHERE conversation_id = ? AND id = ?');
+        const firstOccurrenceById = new Map<string, { parsedMessageIndex: number; mappingNodeId: string }>();
+        for (const [parsedMessageIndex, message] of parsed.entries()) {
+          try {
+            insertMessage.run(
+              message.id, conversationId, message.parentId, message.role, message.model,
+              message.contentType, message.text, message.createTime, message.isOnActiveBranch ? 1 : 0,
+            );
+          } catch (error) {
+            if (isMessageIdPrimaryKeyConflict(error)) {
+              const owner = findMessageOwner.get(conversationId, message.id);
+              const firstOccurrence = firstOccurrenceById.get(message.id);
+              const conflictType: 'duplicate-in-payload' | 'unknown' =
+                firstOccurrence ? 'duplicate-in-payload' : 'unknown';
+              console.error('MESSAGE_ID_CONFLICT', JSON.stringify({
+                conflictType,
+                runId,
+                conversationId,
+                rawSha256: sha256,
+                messageId: message.id,
+                idSource: message.idSource,
+                mappingNodeId: message.sourceMappingId,
+                parsedMessageIndex,
+                parsedMessageCount: parsed.length,
+                firstOccurrence: firstOccurrence ?? null,
+                existingConversationId: owner?.conversation_id ?? null,
+              }));
+            }
+            throw error;
+          }
+          if (!firstOccurrenceById.has(message.id)) {
+            firstOccurrenceById.set(message.id, {
+              parsedMessageIndex,
+              mappingNodeId: message.sourceMappingId,
+            });
+          }
         }
         db.prepare(`UPDATE sync_runs SET ${status === 'inserted' ? 'new' : 'updated'} = ${status === 'inserted' ? 'new' : 'updated'} + 1 WHERE id = ?`).run(runId);
         db.exec('COMMIT');

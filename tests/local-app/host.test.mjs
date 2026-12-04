@@ -223,12 +223,12 @@ test('hello bootstraps persistent WAL database; reconnect does not repeat migrat
   const first = await run(t, [hello], { directory });
   const second = await run(t, [hello, frame(request('getStatus'))], { directory });
   assert.equal(first.code, 0);
-  assert.equal(second.values[1].payload.schemaVersion, 5);
+  assert.equal(second.values[1].payload.schemaVersion, 6);
   assert.equal(first.values[0].payload.installId, second.values[0].payload.installId);
   const db = new DatabaseSync(join(directory, 'sync.db'));
   try {
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get().n, 5);
-    assert.equal(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version).join(','), '1,2,3,4,5');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get().n, 6);
+    assert.equal(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version).join(','), '1,2,3,4,5,6');
     assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'host_version'").get().value, '0.7.0');
   } finally { db.close(); }
@@ -251,18 +251,101 @@ test('schema migrations upgrade a version 1 database without replacing metadata'
 
   const { values, code } = await run(t, [frame(request('hello', { protocolVersion: 1, extVersion: 'test' }))], { directory });
   assert.equal(code, 0);
-  assert.equal(values[0].payload.schemaVersion, 5);
+  assert.equal(values[0].payload.schemaVersion, 6);
   const migrated = new DatabaseSync(dbPath);
   try {
     assert.equal(migrated.prepare("SELECT value FROM meta WHERE key = 'install_id'").get().value, 'preserved-install');
     assert.equal(migrated.prepare("SELECT value FROM meta WHERE key = 'host_version'").get().value, '0.7.0');
-    assert.equal(migrated.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get().n, 5);
+    assert.equal(migrated.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get().n, 6);
     assert.equal(migrated.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, 0);
     assert.equal(
       migrated.prepare('PRAGMA table_info(conversations)').all().some(column => column.name === 'list_update_token'),
       true,
     );
   } finally { migrated.close(); }
+});
+
+test('schema v6 scopes message IDs to conversations and preserves existing rows', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'chatgpt-v6-message-ids-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const account = { userId: 'user-1', workspaceId: 'workspace-1' };
+  const messageId = 'shared-message-id';
+  const ownerRaw = {
+    conversation_id: 'chat-owner',
+    mapping: {
+      [messageId]: {
+        parent: null,
+        message: { id: messageId, author: { role: 'assistant' }, content: { parts: ['shared response'] } },
+      },
+    },
+  };
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const seeded = await run(t, [
+    frame(request('beginRun', { runId: 'seed-v6', mode: 'single', account })),
+    frame(request('upsertConversation', {
+      runId: 'seed-v6', conversationId: ownerRaw.conversation_id, raw: ownerRaw, sha256: hash(ownerRaw),
+    })),
+    frame(request('endRun', { runId: 'seed-v6', cancelled: false, failures: [] })),
+  ], { directory });
+  assert.equal(seeded.values[1].type, 'upsertConversation.ok');
+
+  const dbPath = join(directory, 'sync.db');
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    BEGIN IMMEDIATE;
+    CREATE TABLE messages_v5(
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      parent_id TEXT,
+      role TEXT NOT NULL,
+      model TEXT,
+      content_type TEXT,
+      text TEXT NOT NULL,
+      create_time REAL,
+      is_on_active_branch INTEGER NOT NULL CHECK(is_on_active_branch IN (0, 1))
+    );
+    INSERT INTO messages_v5(
+      id, conversation_id, parent_id, role, model, content_type, text, create_time, is_on_active_branch
+    )
+    SELECT id, conversation_id, parent_id, role, model, content_type, text, create_time, is_on_active_branch
+    FROM messages;
+    DROP TABLE messages;
+    ALTER TABLE messages_v5 RENAME TO messages;
+    CREATE INDEX messages_conversation_idx ON messages(conversation_id);
+    DELETE FROM schema_migrations WHERE version = 6;
+    COMMIT;
+  `);
+  legacyDb.close();
+
+  const copiedRaw = structuredClone(ownerRaw);
+  copiedRaw.conversation_id = 'chat-copy';
+  const migrated = await run(t, [
+    frame(request('hello', { protocolVersion: 1, extVersion: 'test' })),
+    frame(request('beginRun', { runId: 'copy-v6', mode: 'single', account })),
+    frame(request('upsertConversation', {
+      runId: 'copy-v6', conversationId: copiedRaw.conversation_id, raw: copiedRaw, sha256: hash(copiedRaw),
+    })),
+    frame(request('endRun', { runId: 'copy-v6', cancelled: false, failures: [] })),
+  ], { directory });
+  assert.equal(migrated.values[0].payload.schemaVersion, 6);
+  assert.equal(migrated.values[2].type, 'upsertConversation.ok');
+
+  const verifyDb = new DatabaseSync(dbPath);
+  try {
+    const primaryKeyColumns = verifyDb.prepare('PRAGMA table_info(messages)').all()
+      .filter(column => column.pk > 0)
+      .sort((left, right) => left.pk - right.pk)
+      .map(column => column.name);
+    assert.deepEqual(primaryKeyColumns, ['conversation_id', 'id']);
+    assert.deepEqual(
+      verifyDb.prepare('SELECT conversation_id, id, text FROM messages WHERE id = ? ORDER BY conversation_id')
+        .all(messageId).map(row => ({ ...row })),
+      [
+        { conversation_id: 'chat-copy', id: messageId, text: 'shared response' },
+        { conversation_id: 'chat-owner', id: messageId, text: 'shared response' },
+      ],
+    );
+  } finally { verifyDb.close(); }
 });
 
 test('single-chat protocol inserts, no-ops, updates, and preserves every branch', async t => {
@@ -448,6 +531,90 @@ test('upsert reports newly inserted message IDs rather than total message count'
   ], { directory });
   assert.equal(updated.values[1].payload.newMessageCount, 1);
   assert.equal(updated.values[1].payload.messageCount, 2);
+});
+
+test('message IDs may repeat across conversations but not within one conversation', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'chatgpt-message-id-scope-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const account = { userId: 'user-1', workspaceId: 'workspace-1' };
+  const runId = 'message-id-scope';
+  const sharedId = 'shared-message-id';
+  const ownerRaw = {
+    conversation_id: 'chat-owner',
+    mapping: {
+      [sharedId]: {
+        parent: null,
+        message: { id: sharedId, author: { role: 'assistant' }, content: { parts: ['PRIVATE_SHARED_TEXT'] } },
+      },
+    },
+  };
+  const copyRaw = structuredClone(ownerRaw);
+  copyRaw.conversation_id = 'chat-copy';
+  const duplicateRaw = {
+    conversation_id: 'chat-duplicate',
+    title: 'PRIVATE_DUPLICATE_TITLE',
+    mapping: {
+      'node-first': {
+        parent: null,
+        message: { id: 'duplicate-message-id', author: { role: 'user' }, content: { parts: ['PRIVATE_DUPLICATE_TEXT'] } },
+      },
+      'node-second': {
+        parent: 'node-first',
+        message: { id: 'duplicate-message-id', author: { role: 'assistant' }, content: { parts: ['PRIVATE_DUPLICATE_TEXT'] } },
+      },
+    },
+  };
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const { values, code } = await run(t, [
+    frame(request('beginRun', { runId, mode: 'single', account })),
+    frame(request('upsertConversation', {
+      runId, conversationId: ownerRaw.conversation_id, raw: ownerRaw, sha256: hash(ownerRaw),
+    }, 'upsert-owner')),
+    frame(request('upsertConversation', {
+      runId, conversationId: copyRaw.conversation_id, raw: copyRaw, sha256: hash(copyRaw),
+    }, 'upsert-copy')),
+    frame(request('upsertConversation', {
+      runId, conversationId: duplicateRaw.conversation_id, raw: duplicateRaw, sha256: hash(duplicateRaw),
+    }, 'upsert-duplicate')),
+    frame(request('endRun', {
+      runId,
+      cancelled: false,
+      failures: [{ conversationId: duplicateRaw.conversation_id, error: 'Message ID conflict', retryable: false }],
+    })),
+  ], { directory });
+  assert.equal(code, 0);
+  assert.equal(values[1].type, 'upsertConversation.ok');
+  assert.equal(values[2].type, 'upsertConversation.ok');
+  assert.equal(values[3].payload.code, 'DB_ERROR');
+
+  const db = new DatabaseSync(join(directory, 'sync.db'));
+  try {
+    assert.deepEqual(
+      db.prepare('SELECT conversation_id, id, text FROM messages WHERE id = ? ORDER BY conversation_id')
+        .all(sharedId).map(row => ({ ...row })),
+      [
+        { conversation_id: 'chat-copy', id: sharedId, text: 'PRIVATE_SHARED_TEXT' },
+        { conversation_id: 'chat-owner', id: sharedId, text: 'PRIVATE_SHARED_TEXT' },
+      ],
+    );
+  } finally { db.close(); }
+  const log = readFileSync(join(directory, 'logs', 'host.log'), 'utf8');
+  const prefix = 'MESSAGE_ID_CONFLICT ';
+  const conflictLines = log.split(/\r?\n/).filter(line => line.includes(` error ${prefix}`));
+  assert.equal(conflictLines.length, 1);
+  const conflict = JSON.parse(conflictLines[0].slice(conflictLines[0].indexOf(prefix) + prefix.length));
+  assert.equal(conflict.conflictType, 'duplicate-in-payload');
+  assert.deepEqual(conflict.firstOccurrence, {
+    parsedMessageIndex: 0, mappingNodeId: 'node-first',
+  });
+  assert.equal(conflict.mappingNodeId, 'node-second');
+  assert.equal(conflict.existingConversationId, 'chat-duplicate');
+  assert.equal(conflict.rawSha256, hash(duplicateRaw));
+  for (const privateValue of [
+    'PRIVATE_SHARED_TEXT', 'PRIVATE_DUPLICATE_TITLE', 'PRIVATE_DUPLICATE_TEXT',
+  ]) {
+    assert.equal(log.includes(privateValue), false);
+  }
 });
 
 test('incremental manifest compares list tokens and advances them only after successful upsert', async t => {

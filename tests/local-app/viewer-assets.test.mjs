@@ -160,7 +160,7 @@ test('archives older than schema 5 still open without files', t => {
   const path = mkdtempSync(join(tmpdir(), 'chatgpt-viewer-schema4-'));
   const accountId = writeConversation(path, assetRaw());
   const db = new DatabaseSync(join(path, 'sync.db'));
-  db.exec('DROP TABLE asset_refs; DROP TABLE assets; ALTER TABLE sync_runs DROP COLUMN assets_json; DELETE FROM schema_migrations WHERE version = 5;');
+  db.exec('DROP TABLE asset_refs; DROP TABLE assets; ALTER TABLE sync_runs DROP COLUMN assets_json; DELETE FROM schema_migrations WHERE version IN (5, 6);');
   db.close();
   const archive = new Archive(path);
   t.after(() => { archive.close(); rmSync(path, { recursive: true, force: true }); });

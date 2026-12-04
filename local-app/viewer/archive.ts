@@ -107,8 +107,8 @@ export class Archive {
     try {
       this.db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000;');
       const version = this.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()?.version;
-      if (version !== 3 && version !== 4 && version !== 5) {
-        throw new ViewerError(409, 'INCOMPATIBLE_SCHEMA', 'This viewer requires archive schema 3, 4, or 5. Update the host/viewer together.');
+      if (version !== 3 && version !== 4 && version !== 5 && version !== 6) {
+        throw new ViewerError(409, 'INCOMPATIBLE_SCHEMA', 'This viewer requires archive schema 3, 4, 5, or 6. Update the host/viewer together.');
       }
       this.schemaVersion = version;
       const required: Record<string, string[]> = {

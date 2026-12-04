@@ -78,10 +78,10 @@ test('schema 5 migration backfills references for conversations already saved', 
   save(db, simpleRaw('plain-chat', 2));
   db.close();
   reader.exec(`DROP TABLE asset_refs; DROP TABLE assets; ALTER TABLE sync_runs DROP COLUMN assets_json;
-    DELETE FROM schema_migrations WHERE version = 5;`);
+    DELETE FROM schema_migrations WHERE version IN (5, 6);`);
   const migrated = openDatabase(directory);
   try {
-    assert.equal(migrated.status().schemaVersion, 5);
+    assert.equal(migrated.status().schemaVersion, 6);
     assert.equal(reader.prepare('SELECT COUNT(*) AS n FROM asset_refs').get().n, 7);
     assert.equal(migrated.status().counts.assetsPending, 7);
     assert.equal(reader.prepare('SELECT COUNT(*) AS n FROM conversations').get().n, 2);

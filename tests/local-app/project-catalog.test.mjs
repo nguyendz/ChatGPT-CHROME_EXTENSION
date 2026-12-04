@@ -211,7 +211,7 @@ test('schema 3 upgrade preserves existing archive data; viewer remains compatibl
   db.upsertConversation('old-run', raw.conversation_id, raw, projectItem(raw).sha256, 'n:100');
   db.endRun('old-run', false, []);
   reader.exec(`DROP TABLE projects; DROP TABLE project_catalog_state; DROP TABLE asset_refs; DROP TABLE assets;
-    ALTER TABLE sync_runs DROP COLUMN assets_json; DELETE FROM schema_migrations WHERE version IN (4, 5);`);
+    ALTER TABLE sync_runs DROP COLUMN assets_json; DELETE FROM schema_migrations WHERE version IN (4, 5, 6);`);
   const tables = {
     accounts: '*', conversations: '*', messages: '*',
     sync_runs: 'id, account_id, owner_id, mode, started_at, ended_at, status, listed, new, updated, unchanged, failed, cancelled',
@@ -224,7 +224,7 @@ test('schema 3 upgrade preserves existing archive data; viewer remains compatibl
   old.close();
   const migrated = openDatabase(directory);
   try {
-    assert.equal(migrated.status().schemaVersion, 5);
+    assert.equal(migrated.status().schemaVersion, 6);
     assert.equal(snapshot(), before);
   } finally { migrated.close(); }
 });

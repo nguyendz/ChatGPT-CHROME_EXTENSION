@@ -31,6 +31,8 @@ export type ChatGptRawConversation = {
 
 export type StoredConversationMessage = {
   id: string;
+  sourceMappingId: string;
+  idSource: 'message.id' | 'mappingId';
   parentId: string | null;
   role: string;
   model: string | null;
@@ -52,6 +54,8 @@ export function parseConversationNodes(rawConversation: ChatGptRawConversation):
   return Object.entries(mapping).flatMap(([mappingId, node]) => {
     const message = node.message;
     if (!message) return [];
+    const messageId = typeof message.id === 'string' && message.id.length > 0 ? message.id : undefined;
+    const idSource: StoredConversationMessage['idSource'] = messageId ? 'message.id' : 'mappingId';
     const content = message.content;
     const parts = Array.isArray(content?.parts)
       ? content.parts
@@ -62,7 +66,9 @@ export function parseConversationNodes(rawConversation: ChatGptRawConversation):
       .join('\n\n');
 
     return [{
-      id: typeof message.id === 'string' && message.id ? message.id : mappingId,
+      id: messageId ?? mappingId,
+      sourceMappingId: mappingId,
+      idSource,
       parentId: typeof node.parent === 'string' ? node.parent : null,
       role: typeof message.author?.role === 'string' ? message.author.role : 'unknown',
       model: typeof message.metadata?.model_slug === 'string' ? message.metadata.model_slug : null,

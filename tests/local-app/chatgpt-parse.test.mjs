@@ -31,3 +31,17 @@ test('storage parser retains every branch and marks only current-node ancestry a
   assert.equal(messages.find(message => message.id === 'assistant-old').parentId, 'user');
   assert.equal(messages.find(message => message.id === 'assistant-old').isOnActiveBranch, false);
 });
+
+test('storage parser records the mapping key when it supplies the stored message ID', () => {
+  const [message] = parseConversationNodes({
+    mapping: {
+      'node-fallback': {
+        parent: null,
+        message: { author: { role: 'user' }, content: { parts: [] } },
+      },
+    },
+  });
+  assert.equal(message.id, 'node-fallback');
+  assert.equal(message.sourceMappingId, 'node-fallback');
+  assert.equal(message.idSource, 'mappingId');
+});
